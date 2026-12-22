@@ -13,17 +13,44 @@ const UP = (process.env.UPSTASH_REDIS_REST_URL || "").replace(/\/$/, ""), UPT = 
 async function redis(...cmd) { const r = await fetch(UP, { method: "POST", headers: { Authorization: "Bearer " + UPT, "Content-Type": "application/json" }, body: JSON.stringify(cmd) }); const j = await r.json(); if (j.error) throw new Error(j.error); return j.result; }
 async function getTrip(code) { if (!UP) return trips[code]; const v = await redis("GET", "trip:" + code); return v ? JSON.parse(v) : undefined; }
 async function putTrip(code, rec) { if (!UP) { trips[code] = rec; saveFile(); return; } await redis("SET", "trip:" + code, JSON.stringify(rec), "EX", 180 * 86400); }   // expires 180 days after the last change
+// Optional: AI itinerary. Any OpenAI-compatible API. Free option: Groq (console.groq.com → API key).
+//   LLM_API_KEY=gsk_…   LLM_BASE_URL=https://api.groq.com/openai/v1 (default)   LLM_MODEL=llama-3.3-70b-versatile (default)
+//   Gemini: LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai  LLM_MODEL=gemini-2.0-flash
+const LLM_KEY = process.env.LLM_API_KEY || "", LLM_URL = (process.env.LLM_BASE_URL || "https://api.groq.com/openai/v1").replace(/\/$/, ""), LLM_MODEL = process.env.LLM_MODEL || "llama-3.3-70b-versatile";
+const aiHits = new Map();                                 // ip → timestamps, 10 AI calls / 10 min
+async function aiPlan(b) {
+  const days = Math.max(1, Math.min(14, Number(b.days) || 1));
+  const sys = `You plan group trips. Reply with JSON only, no prose, shape: {"stops":[{"day":1,"time":"09:00","name":"...","note":"..."}],"pack":["..."]}.
+Rules: day is 1..${days}. 3-6 stops per day, realistic order and travel time, times in 24h "HH:MM". name = place or activity (short). note = one useful line: area, rough cost in RM per person, booking tip, or why. Include meals. Respect the brief (pace, budget, interests, who is going). pack = 8-15 items specific to this trip (skip obvious generic items only if the brief is very short). Use real places when the destination is known.`;
+  const user = `Destination: ${b.to || "(see brief)"}\nDates: ${b.dates || "unknown"} (${days} day${days > 1 ? "s" : ""})\nGroup: ${b.people || "unknown"}\nBrief: ${String(b.brief || "").slice(0, 1500)}`;
+  const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.7, max_tokens: 2500, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content: user }] }) });
+  if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
+  const j = await r.json(); let txt = j.choices?.[0]?.message?.content || "";
+  txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
+  const out = JSON.parse(txt);
+  const stops = (Array.isArray(out.stops) ? out.stops : []).slice(0, 90).map(s => ({ day: Math.max(1, Math.min(days, Number(s.day) || 1)), time: /^\d{2}:\d{2}$/.test(s.time) ? s.time : "", name: String(s.name || "").slice(0, 80), note: String(s.note || "").slice(0, 160) })).filter(s => s.name);
+  const pack = (Array.isArray(out.pack) ? out.pack : []).slice(0, 20).map(x => String(x).slice(0, 40)).filter(Boolean);
+  return { stops, pack };
+}
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
-const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Cache-Control": "no-store" };
+const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Cache-Control": "no-store" };
 const json = (res, code, o) => { res.writeHead(code, { ...CORS, "Content-Type": "application/json" }); res.end(JSON.stringify(o)); };
 
 http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") { res.writeHead(204, CORS); return res.end(); }
   const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress, now = Date.now();
   const h = (hits.get(ip) || []).filter(x => x > now - 60000); h.push(now); hits.set(ip, h); if (h.length > 120) return json(res, 429, { error: "slow down" });
+  if (req.url === "/ai/plan" && req.method === "POST") {
+    if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
+    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 10) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
+    let body = ""; req.on("data", c => { body += c; if (body.length > 8000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+    try { return json(res, 200, await aiPlan(b)); } catch (e) { console.error("ai:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
   const m = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})$/);
-  if (!m) { if (req.url === "/") return json(res, 200, { ok: true, storage: UP ? "upstash" : "file" }); return json(res, 404, { error: "not found" }); }
+  if (!m) { if (req.url === "/") return json(res, 200, { ok: true, storage: UP ? "upstash" : "file", ai: !!LLM_KEY }); return json(res, 404, { error: "not found" }); }
   const code = m[1];
   if (req.method === "GET") { try { const r = await getTrip(code); return json(res, 200, r ? { version: r.version, state: r.state } : { version: 0, state: null }); } catch (e) { return json(res, 500, { error: "storage" }); } }
   if (req.method === "PUT") {
