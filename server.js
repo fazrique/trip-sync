@@ -19,19 +19,25 @@ async function putTrip(code, rec) { if (!UP) { trips[code] = rec; saveFile(); re
 const LLM_KEY = process.env.LLM_API_KEY || "", LLM_URL = (process.env.LLM_BASE_URL || "https://api.groq.com/openai/v1").replace(/\/$/, ""), LLM_MODEL = process.env.LLM_MODEL || "llama-3.3-70b-versatile";
 const aiHits = new Map();                                 // ip → timestamps, 10 AI calls / 10 min
 async function aiPlan(b) {
-  const days = Math.max(1, Math.min(14, Number(b.days) || 1));
-  const sys = `You plan group trips. Reply with JSON only, no prose, shape: {"stops":[{"day":1,"time":"09:00","name":"...","note":"..."}],"pack":["..."]}.
-Rules: day is 1..${days}. 3-6 stops per day, realistic order and travel time, times in 24h "HH:MM". name = place or activity (short). note = one useful line: area, rough cost in RM per person, booking tip, or why. Include meals. Respect the brief (pace, budget, interests, who is going). pack = 8-15 items specific to this trip (skip obvious generic items only if the brief is very short). Use real places when the destination is known.`;
-  const user = `Destination: ${b.to || "(see brief)"}\nDates: ${b.dates || "unknown"} (${days} day${days > 1 ? "s" : ""})\nGroup: ${b.people || "unknown"}\nBrief: ${String(b.brief || "").slice(0, 1500)}`;
+  const fixed = Math.max(0, Math.min(14, Number(b.days) || 0));          // 0 = no dates set: the model decides from the brief
+  const daysRule = fixed ? `The trip is exactly ${fixed} day${fixed > 1 ? "s" : ""}; day is 1..${fixed} and EVERY day must have stops.` : `Work out the number of days from the brief ("3 days 2 nights" = 3 days; default 1 if nothing said; max 14), put it in "days", and give EVERY day stops.`;
+  const sys = `You plan group trips and refine the plan over a conversation. Reply with JSON only, no prose, shape: {"days":3,"stops":[{"day":1,"time":"09:00","name":"...","note":"..."}],"budget":[{"name":"Accommodation (2 nights)","amount":120,"note":"hostel dorm"}],"pack":["..."]}.
+Rules: ${daysRule} When the user asks for a change, keep everything they did not ask to change (same destination, same days, same stops) and return the FULL updated plan, not just the changed part. Never switch destination unless asked. 3-6 stops per day, realistic order and travel time, times in 24h "HH:MM". name = place or activity (short). note = one useful line: area, rough cost in RM per person, booking tip, or why. Include meals. Respect the brief (pace, budget, interests, who is going). budget = 5-10 lines of estimated cost PER PERSON in RM (number only) covering transport to/from, accommodation, food per day, entry fees, local transport, buffer; match the brief's budget level. pack = 8-15 items specific to this trip (skip obvious generic items only if the brief is very short). Use real places when the destination is known.`;
+  const user = `Destination: ${b.to || "(see brief)"}\nDates: ${b.dates || "unknown"} (${fixed ? fixed + " day" + (fixed > 1 ? "s" : "") : "length: see brief"})\nGroup: ${b.people || "unknown"}\nBrief: ${String(b.brief || "").slice(0, 1500)}`;
+  const hist = (Array.isArray(b.history) ? b.history : []).slice(-8).filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string").map(m => ({ role: m.role, content: m.content.slice(0, 6000) }));
+  const cur = b.current ? `\nCurrent plan in the app (user may have edited it):\n${String(b.current).slice(0, 4000)}` : "";
+  const msgs = [{ role: "system", content: sys }, ...(hist.length ? [{ role: "user", content: `Trip context:\n${user}` }, ...hist, { role: "user", content: (b.brief ? String(b.brief).slice(0, 1500) : "Update the plan.") + cur }] : [{ role: "user", content: user + cur }])];
   const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.7, max_tokens: 2500, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content: user }] }) });
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.7, max_tokens: 4000, response_format: { type: "json_object" }, messages: msgs }) });
   if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
   const j = await r.json(); let txt = j.choices?.[0]?.message?.content || "";
   txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
   const out = JSON.parse(txt);
+  const days = fixed || Math.max(1, Math.min(14, Number(out.days) || Math.max(1, ...(Array.isArray(out.stops) ? out.stops : []).map(s => Number(s.day) || 1))));
   const stops = (Array.isArray(out.stops) ? out.stops : []).slice(0, 90).map(s => ({ day: Math.max(1, Math.min(days, Number(s.day) || 1)), time: /^\d{2}:\d{2}$/.test(s.time) ? s.time : "", name: String(s.name || "").slice(0, 80), note: String(s.note || "").slice(0, 160) })).filter(s => s.name);
   const pack = (Array.isArray(out.pack) ? out.pack : []).slice(0, 20).map(x => String(x).slice(0, 40)).filter(Boolean);
-  return { stops, pack };
+  const budget = (Array.isArray(out.budget) ? out.budget : []).slice(0, 15).map(x => ({ name: String(x.name || "").slice(0, 50), amount: Math.max(0, Math.round(Number(String(x.amount).replace(/[^\d.]/g, "")) * 100) / 100 || 0), note: String(x.note || "").slice(0, 80) })).filter(x => x.name && x.amount > 0);
+  return { days, stops, budget, pack };
 }
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
@@ -45,7 +51,7 @@ http.createServer(async (req, res) => {
   if (req.url === "/ai/plan" && req.method === "POST") {
     if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
     const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 10) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
-    let body = ""; req.on("data", c => { body += c; if (body.length > 8000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let body = ""; req.on("data", c => { body += c; if (body.length > 60000) req.destroy(); }); await new Promise(r => req.on("end", r));
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     try { return json(res, 200, await aiPlan(b)); } catch (e) { console.error("ai:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
   }
