@@ -1,0 +1,1 @@
+{ "name": "trip-sync", "version": "1.0.0", "description": "Tiny sync server for the Trip planner: one JSON document per trip code, version-checked.", "main": "server.js", "scripts": { "start": "node server.js" }, "engines": { "node": ">=18" } }
