@@ -41,14 +41,18 @@ Rules: ${daysRule} When the user asks for a change, keep everything they did not
 }
 // Q&A about a trip: short answers grounded in the trip's own data
 async function aiAsk(b) {
-  const sys = `You are the travel assistant inside a group trip planner app used in Malaysia. Answer the user's question briefly and concretely (2-6 sentences, or a short list), in the same language they write in. Use the TRIP DATA below for anything about their plan, people, money, budget or packing; do arithmetic carefully and show the numbers. For places, food, transport, weather patterns and tips, use your general knowledge of the destination and say when something should be checked (opening hours, prices). Currency RM. Don't invent bookings or facts about their trip that aren't in the data. If they ask you to change the plan, tell them to use "Plan it for me" / Update plan in the Plan tab.
+  const sys = `You are the travel assistant inside a group trip planner app used in Malaysia. Reply with JSON only: {"answer":"...","update_plan":true|false,"change_request":"..."}.
+answer: brief and concrete (2-6 sentences or a short list), same language as the user. Use the TRIP DATA below for anything about their plan, people, money, budget or packing; do arithmetic carefully and show the numbers. For places, food, transport, weather patterns and tips use general knowledge of the destination and say what should be double-checked (hours, prices). Currency RM. Never invent bookings or trip facts not in the data.
+update_plan: true ONLY when the user asks to change the itinerary / stops / days / budget / pack list (add, remove, move, replace, make it cheaper, add a beach day, etc.). Questions, opinions and explanations are false. When true, put in change_request a precise one-paragraph instruction for the planner describing exactly what to change (keep everything else as is), and in answer say briefly what you are proposing (the app will show the new plan for approval). When false, change_request is "".
 TRIP DATA:
 ${String(b.trip || "").slice(0, 6000)}`;
   const hist = (Array.isArray(b.history) ? b.history : []).slice(-10).filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string").map(m => ({ role: m.role, content: m.content.slice(0, 2000) }));
   const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.4, max_tokens: 700, messages: [{ role: "system", content: sys }, ...hist, { role: "user", content: String(b.question || "").slice(0, 1500) }] }) });
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.4, max_tokens: 800, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, ...hist, { role: "user", content: String(b.question || "").slice(0, 1500) }] }) });
   if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
-  const j = await r.json(); return { answer: (j.choices?.[0]?.message?.content || "").trim().slice(0, 4000) };
+  const j = await r.json(); let txt = (j.choices?.[0]?.message?.content || "").trim(); txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, "");
+  let o; try { o = JSON.parse(txt); } catch { return { answer: txt.slice(0, 4000), update_plan: false, change_request: "" }; }   // model ignored JSON: treat as plain answer
+  return { answer: String(o.answer || "").slice(0, 4000), update_plan: !!o.update_plan && !!o.change_request, change_request: String(o.change_request || "").slice(0, 1500) };
 }
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
