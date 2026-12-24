@@ -39,6 +39,17 @@ Rules: ${daysRule} When the user asks for a change, keep everything they did not
   const budget = (Array.isArray(out.budget) ? out.budget : []).slice(0, 15).map(x => ({ name: String(x.name || "").slice(0, 50), amount: Math.max(0, Math.round(Number(String(x.amount).replace(/[^\d.]/g, "")) * 100) / 100 || 0), note: String(x.note || "").slice(0, 80) })).filter(x => x.name && x.amount > 0);
   return { days, stops, budget, pack };
 }
+// Q&A about a trip: short answers grounded in the trip's own data
+async function aiAsk(b) {
+  const sys = `You are the travel assistant inside a group trip planner app used in Malaysia. Answer the user's question briefly and concretely (2-6 sentences, or a short list), in the same language they write in. Use the TRIP DATA below for anything about their plan, people, money, budget or packing; do arithmetic carefully and show the numbers. For places, food, transport, weather patterns and tips, use your general knowledge of the destination and say when something should be checked (opening hours, prices). Currency RM. Don't invent bookings or facts about their trip that aren't in the data. If they ask you to change the plan, tell them to use "Plan it for me" / Update plan in the Plan tab.
+TRIP DATA:
+${String(b.trip || "").slice(0, 6000)}`;
+  const hist = (Array.isArray(b.history) ? b.history : []).slice(-10).filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string").map(m => ({ role: m.role, content: m.content.slice(0, 2000) }));
+  const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.4, max_tokens: 700, messages: [{ role: "system", content: sys }, ...hist, { role: "user", content: String(b.question || "").slice(0, 1500) }] }) });
+  if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
+  const j = await r.json(); return { answer: (j.choices?.[0]?.message?.content || "").trim().slice(0, 4000) };
+}
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Cache-Control": "no-store" };
@@ -48,9 +59,17 @@ http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") { res.writeHead(204, CORS); return res.end(); }
   const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress, now = Date.now();
   const h = (hits.get(ip) || []).filter(x => x > now - 60000); h.push(now); hits.set(ip, h); if (h.length > 120) return json(res, 429, { error: "slow down" });
+  if (req.url === "/ai/ask" && req.method === "POST") {
+    if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
+    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 30) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
+    let body = ""; req.on("data", c => { body += c; if (body.length > 60000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+    if (!b.question || !String(b.question).trim()) return json(res, 400, { error: "empty question" });
+    try { return json(res, 200, await aiAsk(b)); } catch (e) { console.error("ai ask:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
   if (req.url === "/ai/plan" && req.method === "POST") {
     if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
-    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 10) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
+    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 30) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
     let body = ""; req.on("data", c => { body += c; if (body.length > 60000) req.destroy(); }); await new Promise(r => req.on("end", r));
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     try { return json(res, 200, await aiPlan(b)); } catch (e) { console.error("ai:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
