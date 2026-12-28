@@ -13,6 +13,11 @@ const UP = (process.env.UPSTASH_REDIS_REST_URL || "").replace(/\/$/, ""), UPT = 
 async function redis(...cmd) { const r = await fetch(UP, { method: "POST", headers: { Authorization: "Bearer " + UPT, "Content-Type": "application/json" }, body: JSON.stringify(cmd) }); const j = await r.json(); if (j.error) throw new Error(j.error); return j.result; }
 async function getTrip(code) { if (!UP) return trips[code]; const v = await redis("GET", "trip:" + code); return v ? JSON.parse(v) : undefined; }
 async function putTrip(code, rec) { if (!UP) { trips[code] = rec; saveFile(); return; } await redis("SET", "trip:" + code, JSON.stringify(rec), "EX", 180 * 86400); }   // expires 180 days after the last change
+
+// live locations — separate from the trip state so pins never conflict with plan edits; forgotten after 2 days
+const locs = {};
+async function getLoc(code) { if (!UP) return locs[code] || { people: {}, meet: null }; const v = await redis("GET", "loc:" + code); return v ? JSON.parse(v) : { people: {}, meet: null }; }
+async function putLoc(code, rec) { if (!UP) { locs[code] = rec; return; } await redis("SET", "loc:" + code, JSON.stringify(rec), "EX", 2 * 86400); }
 // Optional: AI itinerary. Any OpenAI-compatible API. Free option: Groq (console.groq.com → API key).
 //   LLM_API_KEY=gsk_…   LLM_BASE_URL=https://api.groq.com/openai/v1 (default)   LLM_MODEL=llama-3.3-70b-versatile (default)
 //   Gemini: LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai  LLM_MODEL=gemini-2.0-flash
@@ -118,6 +123,24 @@ http.createServer(async (req, res) => {
     let body = ""; req.on("data", c => { body += c; if (body.length > 60000) req.destroy(); }); await new Promise(r => req.on("end", r));
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     try { return json(res, 200, await aiPlan(b)); } catch (e) { console.error("ai:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
+  const lm = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})\/loc$/);
+  if (lm) {
+    const code = lm[1], num = v => (Number.isFinite(+v) ? +v : null);
+    try {
+      if (req.method === "GET") return json(res, 200, await getLoc(code));
+      if (req.method !== "PUT") return json(res, 405, { error: "method" });
+      let body = ""; req.on("data", c => { body += c; if (body.length > 4000) req.destroy(); }); await new Promise(r => req.on("end", r));
+      let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+      const L = await getLoc(code); L.people = L.people || {};
+      const name = String(b.name || "").slice(0, 40);
+      if (name && num(b.lat) != null && num(b.lon) != null) L.people[name] = { lat: +(+b.lat).toFixed(5), lon: +(+b.lon).toFixed(5), acc: Math.round(num(b.acc) || 0), at: now };
+      if (name && b.stop) delete L.people[name];
+      if ("meet" in b) L.meet = b.meet && num(b.meet.lat) != null && num(b.meet.lon) != null ? { lat: +(+b.meet.lat).toFixed(5), lon: +(+b.meet.lon).toFixed(5), label: String(b.meet.label || "").slice(0, 60), by: name, at: now } : null;
+      for (const k in L.people) if (now - L.people[k].at > 12 * 3600000) delete L.people[k];   // a pin older than 12 h is noise
+      if (Object.keys(L.people).length > 30) return json(res, 400, { error: "too many people" });
+      await putLoc(code, L); return json(res, 200, L);
+    } catch (e) { return json(res, 500, { error: "storage" }); }
   }
   const m = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})$/);
   if (!m) { if (req.url === "/") return json(res, 200, { ok: true, storage: UP ? "upstash" : "file", ai: !!LLM_KEY }); return json(res, 404, { error: "not found" }); }
