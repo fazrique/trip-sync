@@ -54,6 +54,19 @@ ${String(b.trip || "").slice(0, 6000)}`;
   let o; try { o = JSON.parse(txt); } catch { return { answer: txt.slice(0, 4000), update_plan: false, change_request: "" }; }   // model ignored JSON: treat as plain answer
   return { answer: String(o.answer || "").slice(0, 4000), update_plan: !!o.update_plan && !!o.change_request, change_request: String(o.change_request || "").slice(0, 1500) };
 }
+// Bookings: pull flight / hotel / train / ticket details out of pasted confirmation text or a photo of it
+async function aiBooking(b) {
+  const sys = `You extract travel bookings from confirmation emails, SMS, PDFs or photos of tickets. Reply with JSON only: {"bookings":[{"type":"flight|hotel|train|bus|ferry|car|activity|other","title":"...","ref":"...","start":"YYYY-MM-DDTHH:MM","end":"YYYY-MM-DDTHH:MM","from":"...","to":"...","address":"...","note":"..."}]}.
+Rules: one entry per segment (an outbound and a return flight are two entries; a hotel stay is one entry with start = check-in, end = check-out). title: short, e.g. "AirAsia X D7 522 KUL → HND" or "APA Hotel Shinjuku". ref: booking/PNR/confirmation number, "" if none. start/end: local date-time; if the time is unknown use "YYYY-MM-DD"; if the year is missing assume the trip dates given. from/to: airports or stations for transport, "" otherwise. address: full street address for hotels/venues if present. note: one short line (terminal, seat, baggage, check-in time, cost with currency). Never invent values: use "" when not in the text. Empty array if there is no booking.`;
+  const content = [{ type: "text", text: `Trip dates: ${b.dates || "unknown"}\n\n${String(b.text || "").slice(0, 8000) || "(see image)"}` }];
+  if (typeof b.image === "string" && /^data:image\/(png|jpe?g|webp);base64,/.test(b.image) && b.image.length < 2_800_000) content.push({ type: "image_url", image_url: { url: b.image } });
+  const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.1, max_tokens: 1500, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content }] }) });
+  if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
+  const j = await r.json(); let txt = (j.choices?.[0]?.message?.content || "").trim(); txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
+  const o = JSON.parse(txt); const T = new Set(["flight", "hotel", "train", "bus", "ferry", "car", "activity", "other"]), dt = v => /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(v) ? v : "";
+  return { bookings: (Array.isArray(o.bookings) ? o.bookings : []).slice(0, 12).map(x => ({ type: T.has(x.type) ? x.type : "other", title: String(x.title || "").slice(0, 80), ref: String(x.ref || "").slice(0, 40), start: dt(String(x.start || "")), end: dt(String(x.end || "")), from: String(x.from || "").slice(0, 60), to: String(x.to || "").slice(0, 60), address: String(x.address || "").slice(0, 160), note: String(x.note || "").slice(0, 120) })).filter(x => x.title) };
+}
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Cache-Control": "no-store" };
@@ -70,6 +83,14 @@ http.createServer(async (req, res) => {
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     if (!b.question || !String(b.question).trim()) return json(res, 400, { error: "empty question" });
     try { return json(res, 200, await aiAsk(b)); } catch (e) { console.error("ai ask:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
+  if (req.url === "/ai/booking" && req.method === "POST") {
+    if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
+    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 30) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
+    let body = ""; req.on("data", c => { body += c; if (body.length > 3_000_000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+    if (!(b.text && String(b.text).trim()) && !b.image) return json(res, 400, { error: "paste the confirmation or attach a photo" });
+    try { return json(res, 200, await aiBooking(b)); } catch (e) { console.error("ai booking:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
   }
   if (req.url === "/ai/plan" && req.method === "POST") {
     if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
