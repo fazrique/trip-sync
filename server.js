@@ -67,6 +67,19 @@ Rules: one entry per segment (an outbound and a return flight are two entries; a
   const o = JSON.parse(txt); const T = new Set(["flight", "hotel", "train", "bus", "ferry", "car", "activity", "other"]), dt = v => /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(v) ? v : "";
   return { bookings: (Array.isArray(o.bookings) ? o.bookings : []).slice(0, 12).map(x => ({ type: T.has(x.type) ? x.type : "other", title: String(x.title || "").slice(0, 80), ref: String(x.ref || "").slice(0, 40), start: dt(String(x.start || "")), end: dt(String(x.end || "")), from: String(x.from || "").slice(0, 60), to: String(x.to || "").slice(0, 60), address: String(x.address || "").slice(0, 160), note: String(x.note || "").slice(0, 120) })).filter(x => x.title) };
 }
+// Receipt photo → one expense line
+async function aiReceipt(b) {
+  const sys = `You read photos of receipts, bills and payment screenshots for a group travel expense tracker. Reply with JSON only: {"name":"...","amount":123.45,"currency":"JPY","date":"YYYY-MM-DD","note":"..."}.
+name: short, what and where ("Ichiran Ramen Shinjuku", "7-Eleven snacks", "JR ticket"). amount: the TOTAL paid, number only. currency: ISO code read from the receipt (¥ = JPY, RM = MYR, ฿ = THB, S$ = SGD, ₩ = KRW, $ in Japan is still JPY unless clearly USD); "" if unsure. date: "" if not visible. note: one short line (items count, payment method, tip) or "". If it is not a receipt, return {"name":"","amount":0,"currency":"","date":"","note":"not a receipt"}.`;
+  const content = [{ type: "text", text: `Trip local currency: ${b.cur || "unknown"}. Home currency MYR.` }];
+  if (typeof b.image === "string" && /^data:image\/(png|jpe?g|webp);base64,/.test(b.image) && b.image.length < 2_800_000) content.push({ type: "image_url", image_url: { url: b.image } }); else throw new Error("no image");
+  const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.1, max_tokens: 300, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content }] }) });
+  if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
+  const j = await r.json(); let txt = (j.choices?.[0]?.message?.content || "").trim(); txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
+  const o = JSON.parse(txt);
+  return { name: String(o.name || "").slice(0, 60), amount: Math.max(0, Math.round(Number(String(o.amount).replace(/[^\d.]/g, "")) * 100) / 100 || 0), currency: /^[A-Z]{3}$/.test(o.currency) ? o.currency : "", date: /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? o.date : "", note: String(o.note || "").slice(0, 80) };
+}
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Cache-Control": "no-store" };
@@ -83,6 +96,13 @@ http.createServer(async (req, res) => {
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     if (!b.question || !String(b.question).trim()) return json(res, 400, { error: "empty question" });
     try { return json(res, 200, await aiAsk(b)); } catch (e) { console.error("ai ask:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
+  if (req.url === "/ai/receipt" && req.method === "POST") {
+    if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
+    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 30) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
+    let body = ""; req.on("data", c => { body += c; if (body.length > 3_000_000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+    try { return json(res, 200, await aiReceipt(b)); } catch (e) { console.error("ai receipt:", e.message); return json(res, 502, { error: "Couldn't read the receipt, try again" }); }
   }
   if (req.url === "/ai/booking" && req.method === "POST") {
     if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
