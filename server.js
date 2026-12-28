@@ -18,6 +18,11 @@ async function putTrip(code, rec) { if (!UP) { trips[code] = rec; saveFile(); re
 const locs = {};
 async function getLoc(code) { if (!UP) return locs[code] || { people: {}, meet: null }; const v = await redis("GET", "loc:" + code); return v ? JSON.parse(v) : { people: {}, meet: null }; }
 async function putLoc(code, rec) { if (!UP) { locs[code] = rec; return; } await redis("SET", "loc:" + code, JSON.stringify(rec), "EX", 2 * 86400); }
+
+// email inbox — bookings found in members' Gmail by the Apps Script (scripts/gmail-to-trip.gs); waits for a tap in the app
+const inboxes = {};
+async function getInbox(code) { if (!UP) return inboxes[code] || { items: [], seen: [] }; const v = await redis("GET", "inbox:" + code); return v ? JSON.parse(v) : { items: [], seen: [] }; }
+async function putInbox(code, rec) { if (!UP) { inboxes[code] = rec; return; } await redis("SET", "inbox:" + code, JSON.stringify(rec), "EX", 60 * 86400); }
 // Optional: AI itinerary. Any OpenAI-compatible API. Free option: Groq (console.groq.com → API key).
 //   LLM_API_KEY=gsk_…   LLM_BASE_URL=https://api.groq.com/openai/v1 (default)   LLM_MODEL=llama-3.3-70b-versatile (default)
 //   Gemini: LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai  LLM_MODEL=gemini-2.0-flash
@@ -123,6 +128,37 @@ http.createServer(async (req, res) => {
     let body = ""; req.on("data", c => { body += c; if (body.length > 60000) req.destroy(); }); await new Promise(r => req.on("end", r));
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     try { return json(res, 200, await aiPlan(b)); } catch (e) { console.error("ai:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
+  if (req.url.startsWith("/gmail-script") && req.method === "GET") {   // the Apps Script with this trip's code filled in (copied from the app)
+    const q = new URL(req.url, "http://x").searchParams, c = String(q.get("code") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32), n = String(q.get("name") || "").replace(/["\\\n]/g, "").slice(0, 40);
+    let src; try { src = require("fs").readFileSync(require("path").join(__dirname, "scripts", "gmail-to-trip.gs"), "utf8"); } catch { return json(res, 404, { error: "script missing" }); }
+    src = src.replace('"PASTE-TRIP-CODE"', JSON.stringify(c || "PASTE-TRIP-CODE")).replace('const YOUR_NAME = "Zac";', `const YOUR_NAME = ${JSON.stringify(n || "Me")};`);
+    res.writeHead(200, { ...CORS, "Content-Type": "text/plain; charset=utf-8" }); return res.end(src);
+  }
+  const im = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})\/inbox$/);
+  if (im) {
+    const code = im[1];
+    try {
+      if (req.method === "GET") { const I = await getInbox(code); return json(res, 200, { items: I.items }); }
+      let body = ""; req.on("data", c => { body += c; if (body.length > 400_000) req.destroy(); }); await new Promise(r => req.on("end", r));
+      let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+      const I = await getInbox(code); I.items = I.items || []; I.seen = I.seen || [];
+      if (req.method === "PUT") {   // the app took or ignored items
+        const drop = new Set((b.dismiss || []).map(String)); I.items = I.items.filter(x => !drop.has(x.id)); await putInbox(code, I); return json(res, 200, { items: I.items });
+      }
+      if (req.method !== "POST") return json(res, 405, { error: "method" });
+      if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server" });
+      const mails = Array.isArray(b.mails) ? b.mails.slice(0, 10) : []; let found = 0, skipped = 0;
+      for (const m of mails) {
+        const id = String(m.id || "").slice(0, 80); if (!id || I.seen.includes(id)) { skipped++; continue; }
+        I.seen.push(id); if (I.seen.length > 500) I.seen = I.seen.slice(-500);
+        const text = `From: ${String(m.from || "").slice(0, 200)}\nSubject: ${String(m.subject || "").slice(0, 300)}\nDate: ${String(m.date || "").slice(0, 60)}\n\n${String(m.text || "").slice(0, 8000)}`;
+        try { const r = await aiBooking({ text, dates: b.dates || "" }); for (const bk of (r.bookings || []).slice(0, 6)) { I.items.push({ ...bk, id: id + ":" + I.items.length + ":" + Math.random().toString(36).slice(2, 6), mail: { subject: String(m.subject || "").slice(0, 120), from: String(m.from || "").slice(0, 80), by: String(b.who || "").slice(0, 40) }, at: now }); found++; } }
+        catch (e) { console.error("inbox ai:", e.message); }
+      }
+      I.items = I.items.slice(-60); await putInbox(code, I);
+      return json(res, 200, { found, skipped, pending: I.items.length });
+    } catch (e) { return json(res, 500, { error: "storage" }); }
   }
   const lm = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})\/loc$/);
   if (lm) {
