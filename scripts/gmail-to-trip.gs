@@ -27,7 +27,7 @@ function scan() {
     const id = m.getId(); if (sent.includes(id)) continue;
     let text = m.getPlainBody() || "";
     // PDF tickets: pull the text out of attachments too (Drive OCR is heavier; plain extraction is enough for most e-tickets)
-    for (const a of m.getAttachments()) if (a.getContentType() === "application/pdf" && a.getSize() < 2_000_000) {
+    for (const a of m.getAttachments()) if (a.getContentType() === "application/pdf" && a.getSize() < 2000000) {
       try { text += "\n\n[PDF " + a.getName() + "]\n" + pdfText(a); } catch (e) {}
     }
     mails.push({ id, from: m.getFrom(), subject: m.getSubject(), date: m.getDate().toISOString(), text: text.slice(0, 12000) });
