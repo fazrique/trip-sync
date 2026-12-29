@@ -79,16 +79,18 @@ Rules: one entry per segment (an outbound and a return flight are two entries; a
 }
 // Receipt photo → one expense line
 async function aiReceipt(b) {
-  const sys = `You read photos of receipts, bills and payment screenshots for a group travel expense tracker. Reply with JSON only: {"name":"...","amount":123.45,"currency":"JPY","date":"YYYY-MM-DD","note":"..."}.
-name: short, what and where ("Ichiran Ramen Shinjuku", "7-Eleven snacks", "JR ticket"). amount: the TOTAL paid, number only. currency: ISO code read from the receipt (¥ = JPY, RM = MYR, ฿ = THB, S$ = SGD, ₩ = KRW, $ in Japan is still JPY unless clearly USD); "" if unsure. date: "" if not visible. note: one short line (items count, payment method, tip) or "". If it is not a receipt, return {"name":"","amount":0,"currency":"","date":"","note":"not a receipt"}.`;
+  const sys = `You read photos of receipts, bills and payment screenshots for a group travel expense tracker. Reply with JSON only: {"name":"...","amount":123.45,"currency":"JPY","date":"YYYY-MM-DD","note":"...","items":[{"name":"...","amount":12.5}]}.
+name: short, what and where ("Ichiran Ramen Shinjuku", "7-Eleven snacks", "JR ticket"). amount: the TOTAL paid, number only. items: the individual lines on the bill as printed (dish, drink, product), each with its line amount (quantity already multiplied; a line "2x Gyoza 600" is one item "Gyoza x2" 1200); leave out subtotal, tax, service charge, discount and total lines; [] if the bill has no item lines or they are unreadable. currency: ISO code read from the receipt (¥ = JPY, RM = MYR, ฿ = THB, S$ = SGD, ₩ = KRW, $ in Japan is still JPY unless clearly USD); "" if unsure. date: "" if not visible. note: one short line (items count, payment method, tip) or "". If it is not a receipt, return {"name":"","amount":0,"currency":"","date":"","note":"not a receipt"}.`;
   const content = [{ type: "text", text: `Trip local currency: ${b.cur || "unknown"}. Home currency MYR.` }];
   if (typeof b.image === "string" && /^data:image\/(png|jpe?g|webp);base64,/.test(b.image) && b.image.length < 2_800_000) content.push({ type: "image_url", image_url: { url: b.image } }); else throw new Error("no image");
   const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.1, max_tokens: 300, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content }] }) });
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.1, max_tokens: 1200, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content }] }) });
   if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
   const j = await r.json(); let txt = (j.choices?.[0]?.message?.content || "").trim(); txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
   const o = JSON.parse(txt);
-  return { name: String(o.name || "").slice(0, 60), amount: Math.max(0, Math.round(Number(String(o.amount).replace(/[^\d.]/g, "")) * 100) / 100 || 0), currency: /^[A-Z]{3}$/.test(o.currency) ? o.currency : "", date: /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? o.date : "", note: String(o.note || "").slice(0, 80) };
+  const num = v => Math.max(0, Math.round(Number(String(v ?? "").replace(/[^\d.]/g, "")) * 100) / 100 || 0);
+  const items = (Array.isArray(o.items) ? o.items : []).map(x => ({ name: String(x && x.name || "").slice(0, 50), amount: num(x && x.amount) })).filter(x => x.name && x.amount > 0).slice(0, 40);
+  return { items, name: String(o.name || "").slice(0, 60), amount: Math.max(0, Math.round(Number(String(o.amount).replace(/[^\d.]/g, "")) * 100) / 100 || 0), currency: /^[A-Z]{3}$/.test(o.currency) ? o.currency : "", date: /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? o.date : "", note: String(o.note || "").slice(0, 80) };
 }
 const MAX = 200 * 1024;                                   // one trip at most 200 KB
 const hits = new Map();                                   // ip → timestamps, 120/min
