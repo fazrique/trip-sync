@@ -77,6 +77,20 @@ Rules: one entry per segment (an outbound and a return flight are two entries; a
   const o = JSON.parse(txt); const T = new Set(["flight", "hotel", "train", "bus", "ferry", "car", "activity", "other"]), dt = v => /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(v) ? v : "";
   return { bookings: (Array.isArray(o.bookings) ? o.bookings : []).slice(0, 12).map(x => ({ type: T.has(x.type) ? x.type : "other", title: String(x.title || "").slice(0, 80), ref: String(x.ref || "").slice(0, 40), start: dt(String(x.start || "")), end: dt(String(x.end || "")), from: String(x.from || "").slice(0, 60), to: String(x.to || "").slice(0, 60), address: String(x.address || "").slice(0, 160), note: String(x.note || "").slice(0, 120) })).filter(x => x.title) };
 }
+// Point & ask: a photo of a menu, sign, ticket machine, product or notice → what it says and what to do
+async function aiLens(b) {
+  const sys = `You are a travel lens. The traveller points their phone camera at something while abroad: a menu, a sign, a ticket or vending machine, a product label, a timetable, a notice. Reply with JSON only:
+{"kind":"menu|sign|machine|product|ticket|timetable|notice|other","title":"3-6 word label of what this is","english":"plain English of the important text (translate; keep it short, bullet-ish lines separated by \\n)","answer":"what the traveller needs to know, 2-6 short lines separated by \\n: what it is, how to use it or what to pick, warnings (allergens, no-photo, cash only, last order), and if they asked a question, the answer first","prices":[{"item":"as printed","local":"¥980","home":"≈ RM 29"}]}.
+Rules: prices: only when prices are visible, max 12, convert to the home currency with an approximate current rate and say ≈. If the photo is unreadable or not travel-related, say so in answer and leave the rest empty. Never invent text that is not in the photo.`;
+  const content = [{ type: "text", text: `Where: ${b.city || "?"}, ${b.country || "?"}. Local currency ${b.cur || "?"}, home currency MYR.${b.question ? `\nTraveller asks: ${String(b.question).slice(0, 300)}` : ""}` }];
+  if (typeof b.image === "string" && /^data:image\/(png|jpe?g|webp);base64,/.test(b.image) && b.image.length < 2_800_000) content.push({ type: "image_url", image_url: { url: b.image } }); else throw new Error("no image");
+  const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LLM_MODEL, temperature: 0.2, max_tokens: 1200, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content }] }) });
+  if (!r.ok) throw new Error("llm " + r.status + " " + (await r.text()).slice(0, 200));
+  const j = await r.json(); let txt = (j.choices?.[0]?.message?.content || "").trim(); txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
+  const o = JSON.parse(txt); const str = (v, n) => String(v ?? "").slice(0, n);
+  return { kind: str(o.kind, 12), title: str(o.title, 60), english: str(o.english, 1500), answer: str(o.answer, 1500), prices: (Array.isArray(o.prices) ? o.prices : []).slice(0, 12).map(x => ({ item: str(x && x.item, 50), local: str(x && x.local, 20), home: str(x && x.home, 20) })).filter(x => x.item) };
+}
 // Receipt photo → one expense line
 async function aiReceipt(b) {
   const sys = `You read photos of receipts, bills and payment screenshots for a group travel expense tracker. Reply with JSON only: {"name":"...","amount":123.45,"currency":"JPY","date":"YYYY-MM-DD","note":"...","items":[{"name":"...","amount":12.5}]}.
@@ -108,6 +122,13 @@ http.createServer(async (req, res) => {
     let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
     if (!b.question || !String(b.question).trim()) return json(res, 400, { error: "empty question" });
     try { return json(res, 200, await aiAsk(b)); } catch (e) { console.error("ai ask:", e.message); return json(res, 502, { error: "AI failed, try again" }); }
+  }
+  if (req.url === "/ai/lens" && req.method === "POST") {
+    if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
+    const ah = (aiHits.get(ip) || []).filter(x => x > now - 600000); ah.push(now); aiHits.set(ip, ah); if (ah.length > 30) return json(res, 429, { error: "Too many AI requests, try again in a few minutes" });
+    let body = ""; req.on("data", c => { body += c; if (body.length > 3_000_000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+    try { return json(res, 200, await aiLens(b)); } catch (e) { console.error("ai lens:", e.message); return json(res, 502, { error: "Couldn't read the photo, try again with better light" }); }
   }
   if (req.url === "/ai/receipt" && req.method === "POST") {
     if (!LLM_KEY) return json(res, 503, { error: "AI not set up on this server (LLM_API_KEY missing)" });
