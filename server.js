@@ -23,6 +23,38 @@ async function putLoc(code, rec) { if (!UP) { locs[code] = rec; return; } await 
 const inboxes = {};
 async function getInbox(code) { if (!UP) return inboxes[code] || { items: [], seen: [] }; const v = await redis("GET", "inbox:" + code); return v ? JSON.parse(v) : { items: [], seen: [] }; }
 async function putInbox(code, rec) { if (!UP) { inboxes[code] = rec; return; } await redis("SET", "inbox:" + code, JSON.stringify(rec), "EX", 60 * 86400); }
+// Web Push (no packages): VAPID keys from env (VAPID_PRIVATE_JWK / VAPID_SUBJECT) or generated once and kept with the trips; subscriptions per trip code
+const crypto = require("node:crypto");
+const kv = {}; async function getKV(k) { if (!UP) return kv[k]; const v = await redis("GET", k); return v ? JSON.parse(v) : undefined; }
+async function putKV(k, v, ttl) { if (!UP) { kv[k] = v; if (k === "vapid") { try { fs.writeFileSync(path.join(DIR, "vapid.json"), JSON.stringify(v)); } catch {} } return; } await redis("SET", k, JSON.stringify(v), ...(ttl ? ["EX", ttl] : [])); }
+let VAPID = null;
+async function vapid() { if (VAPID) return VAPID;
+  if (process.env.VAPID_PRIVATE_JWK) { try { VAPID = { jwk: JSON.parse(process.env.VAPID_PRIVATE_JWK) }; } catch {} }
+  if (!VAPID) { let saved = await getKV("vapid"); if (!saved && !UP) { try { saved = JSON.parse(fs.readFileSync(path.join(DIR, "vapid.json"), "utf8")); } catch {} }
+    if (saved && saved.jwk) VAPID = saved; else { const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }); VAPID = { jwk: privateKey.export({ format: "jwk" }) }; await putKV("vapid", VAPID); } }
+  const j = VAPID.jwk; VAPID.pub = Buffer.concat([Buffer.from([4]), Buffer.from(j.x, "base64url"), Buffer.from(j.y, "base64url")]).toString("base64url");
+  VAPID.key = crypto.createPrivateKey({ key: j, format: "jwk" }); VAPID.sub = process.env.VAPID_SUBJECT || "mailto:trip@example.com"; return VAPID; }
+const b64u = b => Buffer.from(b).toString("base64url");
+function vapidAuth(V, endpoint) { const aud = new URL(endpoint).origin, h = b64u(JSON.stringify({ typ: "JWT", alg: "ES256" })), c = b64u(JSON.stringify({ aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: V.sub }));
+  const sig = crypto.sign("sha256", Buffer.from(h + "." + c), { key: V.key, dsaEncoding: "ieee-p1363" }); return `vapid t=${h}.${c}.${b64u(sig)}, k=${V.pub}`; }
+function encryptPush(sub, text) {   // RFC 8291 aes128gcm
+  const uaPub = Buffer.from(sub.keys.p256dh, "base64url"), auth = Buffer.from(sub.keys.auth, "base64url");
+  const ecdh = crypto.createECDH("prime256v1"); const asPub = ecdh.generateKeys(); const shared = ecdh.computeSecret(uaPub); const salt = crypto.randomBytes(16);
+  const hk = (saltB, ikm, info, len) => Buffer.from(crypto.hkdfSync("sha256", ikm, saltB, info, len));
+  const prk = hk(auth, shared, Buffer.concat([Buffer.from("WebPush: info\0"), uaPub, asPub]), 32);
+  const cek = hk(salt, prk, Buffer.from("Content-Encoding: aes128gcm\0"), 16), nonce = hk(salt, prk, Buffer.from("Content-Encoding: nonce\0"), 12);
+  const c = crypto.createCipheriv("aes-128-gcm", cek, nonce); const ct = Buffer.concat([c.update(Buffer.concat([Buffer.from(text), Buffer.from([2])])), c.final(), c.getAuthTag()]);
+  const rs = Buffer.alloc(4); rs.writeUInt32BE(4096); return Buffer.concat([salt, rs, Buffer.from([asPub.length]), asPub, ct]); }
+async function sendPush(sub, payload) { const V = await vapid(); const body = encryptPush(sub, JSON.stringify(payload));
+  const r = await fetch(sub.endpoint, { method: "POST", headers: { Authorization: vapidAuth(V, sub.endpoint), "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream", TTL: "86400", Urgency: "high" }, body });
+  return r.status; }
+async function getPush(code) { return (await getKV("push:" + code)) || { subs: {} }; }
+async function putPush(code, rec) { await putKV("push:" + code, rec, 180 * 86400); }
+const pushHits = new Map();
+async function notifyTrip(code, from, payload) {   // everyone on the trip except the sender; dead subscriptions are dropped
+  const P = await getPush(code); let sent = 0, dropped = 0;
+  await Promise.all(Object.entries(P.subs).map(async ([k, e]) => { if (e.name && e.name === from) return; try { const st = await sendPush(e.sub, payload); if (st === 404 || st === 410) { delete P.subs[k]; dropped++; } else if (st < 300) sent++; } catch {} }));
+  if (dropped) await putPush(code, P); return { sent, dropped }; }
 // Optional: AI itinerary. Any OpenAI-compatible API. Free option: Groq (console.groq.com → API key).
 //   LLM_API_KEY=gsk_…   LLM_BASE_URL=https://api.groq.com/openai/v1 (default)   LLM_MODEL=llama-3.3-70b-versatile (default)
 //   Gemini: LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai  LLM_MODEL=gemini-2.0-flash
@@ -183,6 +215,26 @@ http.createServer(async (req, res) => {
       return json(res, 200, { found, skipped, pending: I.items.length });
     } catch (e) { return json(res, 500, { error: "storage" }); }
   }
+  if (req.url === "/push/key" && req.method === "GET") { try { const V = await vapid(); return json(res, 200, { key: V.pub }); } catch (e) { console.error("vapid:", e.message); return json(res, 500, { error: "push keys" }); } }
+  const mp = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})\/push$/);
+  if (mp && (req.method === "PUT" || req.method === "DELETE")) {
+    let body = ""; req.on("data", c => { body += c; if (body.length > 8000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body || "{}"); } catch { return json(res, 400, { error: "bad json" }); }
+    const sub = b.sub; if (!sub || typeof sub.endpoint !== "string" || !/^https:\/\//.test(sub.endpoint)) return json(res, 400, { error: "no subscription" });
+    const key = crypto.createHash("sha1").update(sub.endpoint).digest("hex").slice(0, 16); const P = await getPush(mp[1]);
+    if (req.method === "DELETE") { delete P.subs[key]; await putPush(mp[1], P); return json(res, 200, { ok: true, count: Object.keys(P.subs).length }); }
+    if (!sub.keys || !sub.keys.p256dh || !sub.keys.auth) return json(res, 400, { error: "no keys" });
+    if (Object.keys(P.subs).length > 40 && !P.subs[key]) return json(res, 400, { error: "too many devices" });
+    P.subs[key] = { name: String(b.name || "").slice(0, 40), sub: { endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) } }, at: now }; await putPush(mp[1], P);
+    return json(res, 200, { ok: true, count: Object.keys(P.subs).length }); }
+  const mn = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})\/notify$/);
+  if (mn && req.method === "POST") {
+    const ph = (pushHits.get(ip) || []).filter(x => x > now - 600000); ph.push(now); pushHits.set(ip, ph); if (ph.length > 30) return json(res, 429, { error: "Too many nudges, try again in a few minutes" });
+    let body = ""; req.on("data", c => { body += c; if (body.length > 4000) req.destroy(); }); await new Promise(r => req.on("end", r));
+    let b; try { b = JSON.parse(body); } catch { return json(res, 400, { error: "bad json" }); }
+    const text = String(b.body || "").trim().slice(0, 200); if (!text) return json(res, 400, { error: "empty message" });
+    try { const r = await notifyTrip(mn[1], String(b.from || "").slice(0, 40), { title: String(b.title || "Trip").slice(0, 60), body: text, url: String(b.url || "").slice(0, 200), tag: String(b.tag || "nudge").slice(0, 30) }); return json(res, 200, r); }
+    catch (e) { console.error("notify:", e.message); return json(res, 502, { error: "push failed" }); } }
   const lm = req.url.match(/^\/t\/([A-Za-z0-9_-]{6,32})\/loc$/);
   if (lm) {
     const code = lm[1], num = v => (Number.isFinite(+v) ? +v : null);
@@ -198,6 +250,7 @@ http.createServer(async (req, res) => {
       if ("meet" in b) L.meet = b.meet && num(b.meet.lat) != null && num(b.meet.lon) != null ? { lat: +(+b.meet.lat).toFixed(5), lon: +(+b.meet.lon).toFixed(5), label: String(b.meet.label || "").slice(0, 60), by: name, at: now } : null;
       for (const k in L.people) if (now - L.people[k].at > 12 * 3600000) delete L.people[k];   // a pin older than 12 h is noise
       if (Object.keys(L.people).length > 30) return json(res, 400, { error: "too many people" });
+      if ("meet" in b && L.meet) notifyTrip(code, name, { title: "📌 Meet point", body: `${name || "Someone"} set a meet point${L.meet.label ? ": " + L.meet.label : ""}`, url: "#" + code, tag: "meet" }).catch(() => {});
       await putLoc(code, L); return json(res, 200, L);
     } catch (e) { return json(res, 500, { error: "storage" }); }
   }
